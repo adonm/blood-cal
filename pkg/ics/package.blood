@@ -1,9 +1,9 @@
 /// Pure-Blood zero-capability RFC 5545 iCalendar (`.ics`) parser and recurrence rule expansion.
 Package {
     name: "ics"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     deps: [
-        Dep { name: "date", source: .Path { path: "../date" }, caps: [] }
+        Dep { name: "date", caps: [] }
     ]
 }
