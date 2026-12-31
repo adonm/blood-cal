@@ -1,0 +1,34 @@
+# Bandage static analysis & architecture rules for blood-cal.
+
+public_packages = ["date", "ics"]
+
+[rules]
+unused-file = "error"
+unused-export = "error"
+unused-function = "error"
+unused-type = "error"
+unused-const = "error"
+unused-variant = "error"
+unused-field = "error"
+unused-dependency = "error"
+unlisted-dependency = "error"
+package-cycle = "error"
+boundary-violation = "error"
+duplicate-function = "error"
+code-duplication = "error"
+stale-suppression = "error"
+missing-suppression-reason = "error"
+test-only-definition = "error"
+
+[duplication]
+threshold = 1.0
+
+[[boundary]]
+from = "date"
+allow = ["std"]
+reason = "date is a zero-capability std-only civil date leaf package"
+
+[[boundary]]
+from = "ics"
+allow = ["std", "date"]
+reason = "ics is a zero-capability RFC 5545 parser and recurrence package depending only on date"

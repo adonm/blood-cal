@@ -1,0 +1,152 @@
+/// Pure zero-capability unit tests for `date`.
+namespace date
+
+test "is_leap_year and days_in_month handle Gregorian century and 400-year rules" {
+    assert is_leap_year(2000i64)
+    assert is_leap_year(2024i64)
+    assert is_leap_year(2400i64)
+    assert !is_leap_year(1900i64)
+    assert !is_leap_year(2100i64)
+    assert !is_leap_year(2026i64)
+
+    assert days_in_month(2024i64, 2i64) == 29i64
+    assert days_in_month(2026i64, 2i64) == 28i64
+    assert days_in_month(1900i64, 2i64) == 28i64
+    assert days_in_month(2000i64, 2i64) == 29i64
+    assert days_in_month(2026i64, 1i64) == 31i64
+    assert days_in_month(2026i64, 4i64) == 30i64
+    assert days_in_month(2026i64, 12i64) == 31i64
+}
+
+test "ymd_to_days, days_to_ymd, and add_days round-trip across epoch and leap boundaries" {
+    assert ymd_to_days(1970i64, 1i64, 1i64) == 0i64
+    assert days_to_ymd(0i64) == (1970i64, 1i64, 1i64)
+
+    assert ymd_to_days(1969i64, 12i64, 31i64) == -1i64
+    assert days_to_ymd(-1i64) == (1969i64, 12i64, 31i64)
+
+    assert ymd_to_days(1970i64, 1i64, 2i64) == 1i64
+    assert days_to_ymd(1i64) == (1970i64, 1i64, 2i64)
+
+    // 2000-02-29 leap day round-trip and adjacency
+    let d2000 = ymd_to_days(2000i64, 2i64, 29i64)
+    assert days_to_ymd(d2000) == (2000i64, 2i64, 29i64)
+    assert days_to_ymd(d2000 - 1i64) == (2000i64, 2i64, 28i64)
+    assert days_to_ymd(d2000 + 1i64) == (2000i64, 3i64, 1i64)
+
+    // add_days across leap year, non-leap year, and negative deltas
+    assert add_days(2024i64, 2i64, 28i64, 1i64) == (2024i64, 2i64, 29i64)
+    assert add_days(2024i64, 2i64, 28i64, 2i64) == (2024i64, 3i64, 1i64)
+    assert add_days(2025i64, 2i64, 28i64, 1i64) == (2025i64, 3i64, 1i64)
+    assert add_days(2026i64, 1i64, 1i64, -1i64) == (2025i64, 12i64, 31i64)
+    assert add_days(1970i64, 1i64, 1i64, -365i64) == (1969i64, 1i64, 1i64)
+    assert add_days(2026i64, 4i64, 10i64, 0i64) == (2026i64, 4i64, 10i64)
+
+    // Sweep 1500 consecutive days around 2024-2028 to verify strict monotonicity and inverse
+    let start = ymd_to_days(2024i64, 1i64, 1i64)
+    for i in 0i64..1500i64 {
+        let day = start + i
+        let (y, m, d) = days_to_ymd(day)
+        assert ymd_to_days(y, m, d) == day
+    }
+}
+
+test "days_to_dow and dow_short match known calendar dates including pre-epoch" {
+    // 1970-01-01 was a Thursday (4)
+    assert days_to_dow(0i64) == 4i64
+    assert dow_short(4i64) == "Thu"
+
+    // 1969-12-31 was a Wednesday (3)
+    assert days_to_dow(-1i64) == 3i64
+    assert dow_short(3i64) == "Wed"
+
+    // 1969-12-28 was a Sunday (0)
+    assert days_to_dow(-4i64) == 0i64
+    assert dow_short(0i64) == "Sun"
+
+    // 1969-12-27 was a Saturday (6)
+    assert days_to_dow(-5i64) == 6i64
+    assert dow_short(6i64) == "Sat"
+
+    // 2026-04-10 is a Friday (5)
+    let fri = ymd_to_days(2026i64, 4i64, 10i64)
+    assert days_to_dow(fri) == 5i64
+    assert dow_short(days_to_dow(fri)) == "Fri"
+    assert dow_short(days_to_dow(fri + 1i64)) == "Sat"
+    assert dow_short(days_to_dow(fri + 2i64)) == "Sun"
+    assert dow_short(days_to_dow(fri + 3i64)) == "Mon"
+    assert dow_short(days_to_dow(fri + 4i64)) == "Tue"
+    assert dow_short(days_to_dow(fri + 5i64)) == "Wed"
+    assert dow_short(days_to_dow(fri + 6i64)) == "Thu"
+}
+
+test "format_ymd and parse_ymd validate and round-trip dates" {
+    assert format_ymd(2026i64, 4i64, 10i64) == "2026-04-10"
+    assert format_ymd(1970i64, 1i64, 1i64) == "1970-01-01"
+    assert format_ymd(5i64, 3i64, 9i64) == "0005-03-09"
+
+    assert parse_ymd("2026-04-10") == .Some((2026i64, 4i64, 10i64))
+    assert parse_ymd("  2024-02-29  ") == .Some((2024i64, 2i64, 29i64))
+    assert parse_ymd("1969-12-31") == .Some((1969i64, 12i64, 31i64))
+    assert parse_ymd("2000-02-29") == .Some((2000i64, 2i64, 29i64))
+
+    // Reject invalid dates and malformed inputs
+    assert parse_ymd("2026-02-29").is_none()
+    assert parse_ymd("1900-02-29").is_none()
+    assert parse_ymd("2026-04-31").is_none()
+    assert parse_ymd("2026-00-10").is_none()
+    assert parse_ymd("2026-13-01").is_none()
+    assert parse_ymd("2026-01-00").is_none()
+    assert parse_ymd("0000-01-01").is_none()
+    assert parse_ymd("2026/04/10").is_none()
+    assert parse_ymd("2026-4-10").is_none()
+    assert parse_ymd("+202-01-01").is_none()
+    assert parse_ymd("not-a-date").is_none()
+    assert parse_ymd("").is_none()
+}
+
+test "local_ymd_from_ms applies positive, negative, and zero timezone offsets" {
+    // Epoch UTC
+    assert local_ymd_from_ms(0i64, 0i64) == "1970-01-01"
+    // Epoch in UTC-5 (-18000s) is previous day
+    assert local_ymd_from_ms(0i64, -18000i64) == "1969-12-31"
+    // 1 ms before epoch UTC is 1969-12-31
+    assert local_ymd_from_ms(-1i64, 0i64) == "1969-12-31"
+    // 2026-04-10 20:00:00 UTC + 8h (Perth) => 2026-04-11 04:00 local
+    let apr10_20utc_ms = (ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 20i64 * 3600i64) * 1000i64
+    assert local_ymd_from_ms(apr10_20utc_ms, 0i64) == "2026-04-10"
+    assert local_ymd_from_ms(apr10_20utc_ms, 8i64 * 3600i64) == "2026-04-11"
+    // 2026-04-10 02:00:00 UTC - 5h (New York) => 2026-04-09 21:00 local
+    let apr10_02utc_ms = (ymd_to_days(2026i64, 4i64, 10i64) * 86400i64 + 2i64 * 3600i64) * 1000i64
+    assert local_ymd_from_ms(apr10_02utc_ms, -5i64 * 3600i64) == "2026-04-09"
+}
+
+test "normalize_hhmm handles 24h, 12h am/pm, seconds, and rejects invalid times" {
+    assert normalize_hhmm("9:30") == .Some("09:30")
+    assert normalize_hhmm("09:30") == .Some("09:30")
+    assert normalize_hhmm("00:00") == .Some("00:00")
+    assert normalize_hhmm("23:59") == .Some("23:59")
+    assert normalize_hhmm("15:30:45") == .Some("15:30")
+    assert normalize_hhmm("3:30pm") == .Some("15:30")
+    assert normalize_hhmm("3:30 PM") == .Some("15:30")
+    assert normalize_hhmm("3pm") == .Some("15:00")
+    assert normalize_hhmm("12pm") == .Some("12:00")
+    assert normalize_hhmm("12:15pm") == .Some("12:15")
+    assert normalize_hhmm("12am") == .Some("00:00")
+    assert normalize_hhmm("12:05am") == .Some("00:05")
+    assert normalize_hhmm("7am") == .Some("07:00")
+
+    // Reject out-of-range and malformed values
+    assert normalize_hhmm("").is_none()
+    assert normalize_hhmm("   ").is_none()
+    assert normalize_hhmm("24:00").is_none()
+    assert normalize_hhmm("12:60").is_none()
+    assert normalize_hhmm("12:00:60").is_none()
+    assert normalize_hhmm("0am").is_none()
+    assert normalize_hhmm("0pm").is_none()
+    assert normalize_hhmm("13pm").is_none()
+    assert normalize_hhmm("13am").is_none()
+    assert normalize_hhmm("-1:00").is_none()
+    assert normalize_hhmm("9").is_none()
+    assert normalize_hhmm("noon").is_none()
+}

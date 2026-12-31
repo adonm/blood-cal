@@ -1,0 +1,128 @@
+/// Pure zero-capability unit tests for RFC 5545 `.ics` parsing and recurrence expansion.
+namespace ics
+
+test "unfold_lines joins CRLF and LF folded continuations with space or tab" {
+    let raw = "BEGIN:VCALENDAR\r\nSUMMARY:Very Long\r\n  Event\t\r\n\tTitle\r\nEND:VCALENDAR\r\n"
+    let lines = unfold_lines(raw)
+    assert lines.len() == 3u64
+    assert lines[0u64] == "BEGIN:VCALENDAR"
+    assert lines[1u64] == "SUMMARY:Very Long Event\tTitle"
+    assert lines[2u64] == "END:VCALENDAR"
+}
+
+test "unescape_text handles RFC 5545 escapes in a single pass" {
+    assert unescape_text("Studio\\, Room 2\\; Floor 3") == "Studio, Room 2; Floor 3"
+    assert unescape_text("Line 1\\nLine 2\\NLine 3") == "Line 1\nLine 2\nLine 3"
+    assert unescape_text("Path C:\\\\temp\\\\notes") == "Path C:\\temp\\notes"
+    // Escaped backslash followed by n must stay literal backslash + n, not newline
+    assert unescape_text("literal \\\\n stay") == "literal \\n stay"
+}
+
+test "parse_ics_calendar handles multi-event ICS, folded lines, UID, all-day vs timed, VALARM, and RRULE" {
+    let raw = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Blood//Cal//EN\r\nBEGIN:VEVENT\r\nUID:standup-001@example.com\r\nSUMMARY:Weekly\r\n Standup\r\nDTSTART;TZID=Australia/Perth:20260410T093000\r\nDTEND;TZID=Australia/Perth:20260410T100000\r\nRRULE:FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,FR;UNTIL=20260515T235959Z;COUNT=6\r\nLOCATION:Studio\\, Room 2\r\nDESCRIPTION:Sync on roadmap\\nBring coffee\\; check PRs\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nSUMMARY:Alarm Summary Must Be Ignored\r\nDESCRIPTION:Alarm Description Must Be Ignored\r\nEND:VALARM\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:bins-002@example.com\r\nSUMMARY:Bins Out\r\nDTSTART;VALUE=DATE:20260411\r\nDTEND;VALUE=DATE:20260412\r\nRRULE:FREQ=WEEKLY;BYDAY=SA\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+
+    let evs = parse_ics_calendar(raw)
+    assert evs.len() == 2u64
+
+    assert evs[0u64].uid == "standup-001@example.com"
+    assert evs[0u64].title == "WeeklyStandup"
+    assert evs[0u64].start_date == "2026-04-10"
+    assert evs[0u64].start_time == "09:30"
+    assert evs[0u64].end_date == "2026-04-10"
+    assert evs[0u64].end_time == "10:00"
+    assert evs[0u64].r#recur == "weekly"
+    assert evs[0u64].recur_days == "mon,fri"
+    assert evs[0u64].until_date == "2026-05-15"
+    assert evs[0u64].interval == 2i64
+    assert evs[0u64].count == 6i64
+    assert evs[0u64].location == "Studio, Room 2"
+    assert evs[0u64].notes == "Sync on roadmap\nBring coffee; check PRs"
+    assert evs[0u64].source == "ics"
+
+    // Second event is all-day (empty start_time and end_time)
+    assert evs[1u64].uid == "bins-002@example.com"
+    assert evs[1u64].title == "Bins Out"
+    assert evs[1u64].start_date == "2026-04-11"
+    assert evs[1u64].start_time.is_empty()
+    assert evs[1u64].end_date == "2026-04-12"
+    assert evs[1u64].end_time.is_empty()
+    assert evs[1u64].r#recur == "weekly"
+    assert evs[1u64].recur_days == "sat"
+}
+
+test "parse_ics_calendar handles truncated and malformed inputs without panicking" {
+    assert parse_ics_calendar("").is_empty()
+    assert parse_ics_calendar("BEGIN:VCALENDAR\nBEGIN:VEVENT\nSUMMARY:Truncated").is_empty()
+    // Event missing DTSTART is skipped
+    assert parse_ics_calendar("BEGIN:VEVENT\nSUMMARY:No Date\nEND:VEVENT").is_empty()
+    // Event with bad DTSTART is skipped
+    assert parse_ics_calendar("BEGIN:VEVENT\nSUMMARY:Bad Date\nDTSTART:20260230\nEND:VEVENT").is_empty()
+}
+
+test "recurrence: daily, weekdays, weekends with interval, until, and count" {
+    // Daily every 2 days, capped at 3 occurrences
+    let daily = RecurrenceRule { freq: "daily", interval: 2i64, count: 3i64 }
+    let d_dates = expand_rule_dates("2026-04-10", daily, "2026-04-09", 10i64)
+    assert d_dates == ["2026-04-10", "2026-04-12", "2026-04-14"]
+
+    // Weekdays starting Fri 2026-04-10 until Tue 2026-04-14
+    let wd = RecurrenceRule { freq: "weekdays", until_date: "2026-04-14" }
+    let wd_dates = expand_rule_dates("2026-04-10", wd, "2026-04-10", 7i64)
+    assert wd_dates == ["2026-04-10", "2026-04-13", "2026-04-14"]
+
+    // Weekends starting Fri 2026-04-10 across 10 days with COUNT=3
+    let we = RecurrenceRule { freq: "weekends", count: 3i64 }
+    let we_dates = expand_rule_dates("2026-04-10", we, "2026-04-10", 14i64)
+    assert we_dates == ["2026-04-11", "2026-04-12", "2026-04-18"]
+}
+
+test "recurrence: weekly with BYDAY, INTERVAL, and COUNT" {
+    // Start Wed 2026-04-08, biweekly on Mon/Wed/Fri, COUNT=4
+    // Week 0: Wed 04-08 (1), Fri 04-10 (2); Week 1 skipped; Week 2: Mon 04-20 (3), Wed 04-22 (4)
+    let rule = parse_rrule("FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;COUNT=4")
+    assert rule.freq == "weekly"
+    assert rule.interval == 2i64
+    assert rule.by_day == "mon,wed,fri"
+    assert rule.count == 4i64
+
+    let dates = expand_rule_dates("2026-04-08", rule, "2026-04-06", 25i64)
+    assert dates == ["2026-04-08", "2026-04-10", "2026-04-20", "2026-04-22"]
+
+    // Weekly with empty by_day defaults to start_date's weekday (Fri)
+    let simple_weekly = RecurrenceRule { freq: "weekly", count: 2i64 }
+    let sw_dates = expand_rule_dates("2026-04-10", simple_weekly, "2026-04-10", 21i64)
+    assert sw_dates == ["2026-04-10", "2026-04-17"]
+}
+
+test "recurrence: monthly and yearly clamp end-of-month and leap day" {
+    // Monthly on the 31st clamps to Feb 28 (2026) and Apr 30
+    let monthly = RecurrenceRule { freq: "monthly", count: 4i64 }
+    let m_dates = expand_rule_dates("2026-01-31", monthly, "2026-01-01", 150i64)
+    assert m_dates == ["2026-01-31", "2026-02-28", "2026-03-31", "2026-04-30"]
+
+    // Bi-monthly interval=2
+    let bimonthly = RecurrenceRule { freq: "monthly", interval: 2i64, count: 3i64 }
+    let bm_dates = expand_rule_dates("2026-01-15", bimonthly, "2026-01-01", 180i64)
+    assert bm_dates == ["2026-01-15", "2026-03-15", "2026-05-15"]
+
+    // Yearly on leap day 2024-02-29 clamps to Feb 28 in non-leap years and returns to Feb 29 in 2028
+    let yearly = RecurrenceRule { freq: "yearly", count: 5i64 }
+    let y_dates = expand_rule_dates("2024-02-29", yearly, "2024-01-01", 1826i64)
+    assert y_dates == ["2024-02-29", "2025-02-28", "2026-02-28", "2027-02-28", "2028-02-29"]
+}
+
+test "expand_occurrences expands and sorts multiple events by date, start_time, and title" {
+    let raw = "BEGIN:VCALENDAR\r\nBEGIN:VEVENT\r\nUID:e1\r\nSUMMARY:Standup\r\nDTSTART:20260410T093000Z\r\nDTEND:20260410T100000Z\r\nRRULE:FREQ=DAILY;COUNT=2\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:e2\r\nSUMMARY:All Day Holiday\r\nDTSTART;VALUE=DATE:20260410\r\nEND:VEVENT\r\nBEGIN:VEVENT\r\nUID:e3\r\nSUMMARY:Alpha Sync\r\nDTSTART:20260410T093000Z\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    let evs = parse_ics_calendar(raw)
+    let occs = expand_occurrences(evs.view_of(), "2026-04-10", 3i64)
+    assert occs.len() == 4u64
+    // On 2026-04-10: empty start_time sorts first, then 09:30 Alpha Sync, then 09:30 Standup
+    assert occs[0u64].date == "2026-04-10" && occs[0u64].title == "All Day Holiday" && occs[0u64].weekday == "Fri"
+    assert occs[1u64].date == "2026-04-10" && occs[1u64].title == "Alpha Sync"
+    assert occs[2u64].date == "2026-04-10" && occs[2u64].title == "Standup"
+    // On 2026-04-11: Standup occurs a 2nd time
+    assert occs[3u64].date == "2026-04-11" && occs[3u64].title == "Standup" && occs[3u64].weekday == "Sat"
+
+    // Non-positive span returns empty
+    assert expand_occurrences(evs.view_of(), "2026-04-10", 0i64).is_empty()
+}

@@ -1,0 +1,334 @@
+/// Pure zero-capability recurrence rule parsing, date matching, and occurrence expansion.
+namespace ics
+
+/// Normalized calendar recurrence rule supporting RFC 5545 `RRULE` fields and shorthand schedules.
+@derive(std.Eq, std.Show, std.Json)
+pub struct RecurrenceRule {
+    /// Frequency token: `"none"`, `"daily"`, `"weekdays"`, `"weekends"`, `"weekly"`, `"monthly"`, `"yearly"`.
+    pub freq: str = "none"
+    /// Step size between recurring periods (`>= 1`).
+    pub interval: i64 = 1i64
+    /// Optional maximum number of occurrences (`0` means unbounded).
+    pub count: i64 = 0i64
+    /// Optional inclusive end date (`"YYYY-MM-DD"`), or `""` if unbounded.
+    pub until_date: str = ""
+    /// Optional comma-separated weekdays (`"mon,wed,fri"` or RFC 5545 `"MO,WE,FR"`).
+    pub by_day: str = ""
+}
+
+/// Concrete expanded occurrence of a `ParsedCalendarEvent` on a specific `YYYY-MM-DD` date.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ExpandedOccurrence {
+    pub uid: str = ""
+    pub title: str = ""
+    pub date: str = ""
+    pub weekday: str = ""
+    pub start_time: str = ""
+    pub end_time: str = ""
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub r#recur: str = ""
+}
+
+/// Parses a weekday token (`"MO"`, `"mon"`, `"Monday"`, `"1MO"`, `"-1FR"`, etc.) into `0=Sun..6=Sat`.
+pub fn parse_weekday_token(raw: str) -> Option<i64> {
+    let s = std.text.lower(raw.trim())
+    if s.is_empty() { return .None }
+    let i: u64 = 0u64
+    let n = s.len()
+    if i < n && (s.byte(i) == '+' || s.byte(i) == '-') { i += 1u64 }
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' { i += 1u64 }
+    if i >= n { return .None }
+    let tail_v: view str = s[i..n]
+    let t = tail_v.to_owned()
+    if t.len() < 2u64 { return .None }
+    let p2_v: view str = t[0u64..2u64]
+    match p2_v.to_owned() {
+        "su" => .Some(0i64),
+        "mo" => .Some(1i64),
+        "tu" => .Some(2i64),
+        "we" => .Some(3i64),
+        "th" => .Some(4i64),
+        "fr" => .Some(5i64),
+        "sa" => .Some(6i64),
+        _ => .None,
+    }
+}
+
+priv fn dow_to_byday_short(dow: i64) -> str {
+    std.text.lower(date.dow_short(dow))
+}
+
+/// Returns `true` if weekday `dow` (`0=Sun..6=Sat`) matches any entry in comma-separated `by_day`.
+pub fn dow_matches_by_day(dow: i64, by_day: str) -> bool {
+    for tok in by_day.split(",") {
+        if parse_weekday_token(tok) is .Some(d) && d == dow {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parse_rrule_freq(val: str) -> Option<str> {
+    match val {
+        "DAILY" => .Some("daily"),
+        "WEEKLY" => .Some("weekly"),
+        "MONTHLY" => .Some("monthly"),
+        "YEARLY" => .Some("yearly"),
+        _ => .None,
+    }
+}
+
+priv fn parse_rrule_until(val: str) -> Option<str> {
+    let (ud, _ut) = parse_ics_datetime(val)
+    if !ud.is_empty() { return .Some(ud) }
+    if date.parse_ymd(val).is_some() { return .Some(val.clone()) }
+    .None
+}
+
+priv fn append_byday_tokens(mut days: Vec<str>, raw_csv: str) {
+    for tok in raw_csv.split(",") {
+        if parse_weekday_token(tok) is .Some(d) {
+            let s = dow_to_byday_short(d)
+            if !days.contains(s) {
+                days.push(s)
+            }
+        }
+    }
+}
+
+priv fn apply_rrule_part(mut rule: RecurrenceRule, mut days: Vec<str>, part: str) {
+    let p = part.trim()
+    if p.is_empty() { return }
+    let up = std.text.upper(p)
+    if up.starts_with("FREQ=") {
+        let fv: view str = up[5u64..up.len()]
+        if parse_rrule_freq(fv.to_owned()) is .Some(f) { rule.freq = f }
+    } else if up.starts_with("INTERVAL=") {
+        let iv: view str = up[9u64..up.len()]
+        if (try std.num.parse_i64(iv.to_owned())).ok() is .Some(v) && v >= 1i64 { rule.interval = v }
+    } else if up.starts_with("COUNT=") {
+        let cv: view str = up[6u64..up.len()]
+        if (try std.num.parse_i64(cv.to_owned())).ok() is .Some(v) && v >= 1i64 { rule.count = v }
+    } else if up.starts_with("UNTIL=") {
+        let uv: view str = up[6u64..up.len()]
+        if parse_rrule_until(uv.to_owned()) is .Some(ud) { rule.until_date = ud }
+    } else if up.starts_with("BYDAY=") {
+        let dv: view str = up[6u64..up.len()]
+        append_byday_tokens(mut days, dv.to_owned())
+    }
+}
+
+/// Parses an RFC 5545 `RRULE` value (e.g. `"FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE,FR;UNTIL=20261231T235959Z;COUNT=10"`)
+/// into a normalized `RecurrenceRule`.
+pub fn parse_rrule(raw: str) -> RecurrenceRule {
+    let rule = RecurrenceRule {}
+    let days: Vec<str> = []
+    for part in raw.split(";") {
+        apply_rrule_part(mut rule, mut days, part)
+    }
+    rule.by_day = std.text.join(days, ",")
+    rule
+}
+
+/// Converts `0=Sun..6=Sat` to Monday-based week offset `0=Mon..6=Sun`.
+priv fn mon_week_pos(dow: i64) -> i64 {
+    (dow + 6i64) % 7i64
+}
+
+priv fn weekly_mask_matches(
+    start_day: i64,
+    day_num: i64,
+    interval: i64,
+    count: i64,
+    by_day: str,
+) -> bool {
+    let dow = date.days_to_dow(day_num)
+    if !dow_matches_by_day(dow, by_day) { return false }
+
+    let start_pos = mon_week_pos(date.days_to_dow(start_day))
+    let cur_pos = mon_week_pos(dow)
+    let start_week_mon = start_day - start_pos
+    let cur_week_mon = day_num - cur_pos
+    let weeks_diff = (cur_week_mon - start_week_mon) / 7i64
+    if weeks_diff < 0i64 || weeks_diff % interval != 0i64 { return false }
+
+    if count <= 0i64 { return true }
+
+    let per_week: i64 = 0i64
+    let skipped_before_start: i64 = 0i64
+    let in_cur_week_before: i64 = 0i64
+    for pos in 0i64..7i64 {
+        let w = (pos + 1i64) % 7i64
+        if dow_matches_by_day(w, by_day) {
+            per_week += 1i64
+            if pos < start_pos { skipped_before_start += 1i64 }
+            if pos < cur_pos { in_cur_week_before += 1i64 }
+        }
+    }
+    if per_week == 0i64 { return false }
+    let period = weeks_diff / interval
+    let occ_idx = period * per_week + in_cur_week_before - skipped_before_start
+    occ_idx >= 0i64 && occ_idx < count
+}
+
+priv fn daily_matches(start_day: i64, day_num: i64, interval: i64, count: i64) -> bool {
+    let diff = day_num - start_day
+    if diff % interval != 0i64 { return false }
+    count <= 0i64 || diff / interval < count
+}
+
+priv fn monthly_matches(sy: i64, sm: i64, sd: i64, y: i64, m: i64, d: i64, interval: i64, count: i64) -> bool {
+    let months_diff = (y - sy) * 12i64 + (m - sm)
+    if months_diff < 0i64 || months_diff % interval != 0i64 { return false }
+    let dim = date.days_in_month(y, m)
+    let target_d = if sd > dim { dim } else { sd }
+    if d != target_d { return false }
+    count <= 0i64 || months_diff / interval < count
+}
+
+priv fn yearly_matches(sy: i64, sm: i64, sd: i64, y: i64, m: i64, d: i64, interval: i64, count: i64) -> bool {
+    let years_diff = y - sy
+    if years_diff < 0i64 || years_diff % interval != 0i64 || m != sm { return false }
+    let dim = date.days_in_month(y, m)
+    let target_d = if sd > dim { dim } else { sd }
+    if d != target_d { return false }
+    count <= 0i64 || years_diff / interval < count
+}
+
+priv fn exceeds_until_date(until_date: str, day_num: i64) -> bool {
+    let trimmed = until_date.trim()
+    if trimmed.is_empty() { return false }
+    if date.parse_ymd(trimmed) is .Some((uy, um, ud)) {
+        return day_num > date.ymd_to_days(uy, um, ud)
+    }
+    false
+}
+
+/// Checks whether a recurrence rule starting at `start_ymd` occurs on civil date `(y, m, d)`
+/// where `day_num = date.ymd_to_days(y, m, d)`.
+pub fn rule_occurs_on_day(
+    start_ymd: str,
+    rule: RecurrenceRule,
+    y: i64,
+    m: i64,
+    d: i64,
+    day_num: i64,
+) -> bool {
+    let .Some((sy, sm, sd)) = date.parse_ymd(start_ymd) else { return false }
+    let start_day = date.ymd_to_days(sy, sm, sd)
+    if day_num < start_day || exceeds_until_date(rule.until_date, day_num) { return false }
+
+    let interval = if rule.interval < 1i64 { 1i64 } else { rule.interval }
+    let count = rule.count
+    match std.text.lower(rule.freq.trim()) {
+        "" | "none" => day_num == start_day,
+        "daily" => daily_matches(start_day, day_num, interval, count),
+        "weekdays" => weekly_mask_matches(start_day, day_num, interval, count, "mon,tue,wed,thu,fri"),
+        "weekends" => weekly_mask_matches(start_day, day_num, interval, count, "sat,sun"),
+        "weekly" => {
+            let effective_by_day = if !rule.by_day.trim().is_empty() {
+                rule.by_day
+            } else {
+                dow_to_byday_short(date.days_to_dow(start_day))
+            }
+            weekly_mask_matches(start_day, day_num, interval, count, effective_by_day)
+        }
+        "monthly" => monthly_matches(sy, sm, sd, y, m, d, interval, count),
+        "yearly" => yearly_matches(sy, sm, sd, y, m, d, interval, count),
+        _ => day_num == start_day,
+    }
+}
+
+/// Checks whether `ev` occurs on civil date `(y, m, d)` (`day_num = date.ymd_to_days(y, m, d)`).
+pub fn event_occurs_on_day(
+    ev: ParsedCalendarEvent,
+    y: i64,
+    m: i64,
+    d: i64,
+    day_num: i64,
+) -> bool {
+    rule_occurs_on_day(
+        ev.start_date,
+        RecurrenceRule {
+            freq: ev.r#recur.clone(),
+            interval: ev.interval,
+            count: ev.count,
+            until_date: ev.until_date.clone(),
+            by_day: ev.recur_days.clone(),
+        },
+        y,
+        m,
+        d,
+        day_num,
+    )
+}
+
+/// Expands all matching `"YYYY-MM-DD"` dates for a single `RecurrenceRule` across
+/// `[from_ymd .. from_ymd + days_ahead)`.
+pub fn expand_rule_dates(
+    start_ymd: str,
+    rule: RecurrenceRule,
+    from_ymd: str,
+    days_ahead: i64,
+) -> Vec<str> {
+    let out: Vec<str> = []
+    if days_ahead <= 0i64 { return out }
+    let .Some((fy, fm, fd)) = date.parse_ymd(from_ymd) else { return out }
+    let span = if days_ahead > 36600i64 { 36600i64 } else { days_ahead }
+    let base_day = date.ymd_to_days(fy, fm, fd)
+    for offset in 0i64..span {
+        let day_num = base_day + offset
+        let (y, m, d) = date.days_to_ymd(day_num)
+        if rule_occurs_on_day(start_ymd, rule, y, m, d, day_num) {
+            out.push(date.format_ymd(y, m, d))
+        }
+    }
+    out
+}
+
+/// Expands all `events` into concrete chronologically sorted occurrences across
+/// `[from_ymd .. from_ymd + days_ahead)` (inclusive of `from_ymd`).
+pub fn expand_occurrences(
+    events: [ParsedCalendarEvent],
+    from_ymd: str,
+    days_ahead: i64,
+) -> Vec<ExpandedOccurrence> {
+    let out: Vec<ExpandedOccurrence> = []
+    if days_ahead <= 0i64 { return out }
+    let .Some((fy, fm, fd)) = date.parse_ymd(from_ymd) else { return out }
+    let span = if days_ahead > 36600i64 { 36600i64 } else { days_ahead }
+    let base_day = date.ymd_to_days(fy, fm, fd)
+    for offset in 0i64..span {
+        let day_num = base_day + offset
+        let (y, m, d) = date.days_to_ymd(day_num)
+        let date_s = date.format_ymd(y, m, d)
+        let wd = date.dow_short(date.days_to_dow(day_num))
+        for i in 0u64..events.len() {
+            let ev = events[i]
+            if event_occurs_on_day(ev, y, m, d, day_num) {
+                out.push(ExpandedOccurrence {
+                    uid: ev.uid.clone(),
+                    title: ev.title.clone(),
+                    date: date_s.clone(),
+                    weekday: wd.clone(),
+                    start_time: ev.start_time.clone(),
+                    end_time: ev.end_time.clone(),
+                    who: ev.who.clone(),
+                    location: ev.location.clone(),
+                    notes: ev.notes.clone(),
+                    r#recur: ev.r#recur.clone(),
+                })
+            }
+        }
+    }
+    out.sort_by { a, b =>
+        let dc = a.date.cmp(b.date)
+        if dc != Ordering.Equal { return dc }
+        let tc = a.start_time.cmp(b.start_time)
+        if tc != Ordering.Equal { return tc }
+        a.title.cmp(b.title)
+    }
+    out
+}

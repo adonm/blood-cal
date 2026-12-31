@@ -1,0 +1,186 @@
+/// Pure zero-capability RFC 5545 iCalendar (`.ics`) parser.
+namespace ics
+
+/// Normalized calendar event record produced by the pure RFC 5545 `.ics` parser.
+@derive(std.Eq, std.Show, std.Json)
+pub struct ParsedCalendarEvent {
+    pub uid: str = ""
+    pub title: str = ""
+    pub start_date: str = ""
+    pub start_time: str = ""
+    pub end_date: str = ""
+    pub end_time: str = ""
+    pub r#recur: str = ""
+    pub recur_days: str = ""
+    pub until_date: str = ""
+    pub interval: i64 = 1i64
+    pub count: i64 = 0i64
+    pub who: str = ""
+    pub location: str = ""
+    pub notes: str = ""
+    pub source: str = "ics"
+}
+
+/// Unfolds RFC 5545 content lines (§3.1): lines beginning with a single space (`0x20`) or
+/// horizontal tab (`0x09`) are appended to the preceding line after stripping the leading WSP.
+pub fn unfold_lines(raw: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for raw_line in raw.lines() {
+        let line = raw_line.replace("\r", "")
+        if (line.starts_with(" ") || line.starts_with("\t")) && !out.is_empty() {
+            let last_idx = out.len() - 1u64
+            let tail_v: view str = line[1u64..line.len()]
+            let merged = "${out[last_idx]}${tail_v}"
+            out[last_idx] = merged
+        } else {
+            out.push(line)
+        }
+    }
+    out
+}
+
+/// Unescapes RFC 5545 `TEXT` values (§3.3.11) in a single pass:
+/// `\n` / `\N` -> newline, `\,` -> `,`, `\;` -> `;`, `\\` -> `\`.
+pub fn unescape_text(raw: str) -> str {
+    let out: str = ""
+    let i: u64 = 0u64
+    let n = raw.len()
+    while i < n {
+        if raw.byte(i) == '\\' && i + 1u64 < n {
+            let next = raw.byte(i + 1u64)
+            if next == 'n' || next == 'N' {
+                out.push("\n")
+                i += 2u64
+                continue
+            } else if next == ',' {
+                out.push(",")
+                i += 2u64
+                continue
+            } else if next == ';' {
+                out.push(";")
+                i += 2u64
+                continue
+            } else if next == '\\' {
+                out.push("\\")
+                i += 2u64
+                continue
+            }
+        }
+        let next_i = raw.floor_char_boundary(i + 1u64)
+        let step = if next_i > i {
+            next_i
+        } else {
+            let decoded = std.text.decode_char(raw, i)
+            i + decoded.len
+        }
+        let ch_v: view str = raw[i..step]
+        out.push(ch_v.to_owned())
+        i = step
+    }
+    out.trim()
+}
+
+/// Parses an RFC 5545 `DATE` (`YYYYMMDD`) or `DATE-TIME` (`YYYYMMDDTHHMM[SS][Z]`) value
+/// into `("YYYY-MM-DD", "HH:MM")` (or `("", "")` if malformed).
+pub fn parse_ics_datetime(raw: str) -> (str, str) {
+    let s = raw.trim()
+    if s.len() < 8u64 { return ("", "") }
+    let y: view str = s[0u64..4u64]
+    let m: view str = s[4u64..6u64]
+    let d: view str = s[6u64..8u64]
+    let ymd = "${y}-${m}-${d}"
+    if date.parse_ymd(ymd).is_none() { return ("", "") }
+    if s.len() >= 13u64 && (s.byte(8u64) == 'T' || s.byte(8u64) == 't') {
+        let hh: view str = s[9u64..11u64]
+        let mm: view str = s[11u64..13u64]
+        let t = "${hh}:${mm}"
+        return (ymd, date.normalize_hhmm(t) ?? "")
+    }
+    (ymd, "")
+}
+
+priv fn split_ics_property(line: str) -> Option<(str, str)> {
+    let colon = (try line.find(":")).ok()?
+    let key_part_v: view str = line[0u64..colon]
+    let key_part = std.text.upper(key_part_v.to_owned())
+    let val_v: view str = line[(colon + 1u64)..line.len()]
+    let prop = match (try key_part.find(";")) {
+        .Ok(semi) => {
+            let pv: view str = key_part[0u64..semi]
+            pv.to_owned()
+        }
+        .Err(_) => key_part,
+    }
+    .Some((prop, val_v.to_owned()))
+}
+
+priv fn apply_vevent_property(mut ev: ParsedCalendarEvent, line: str) {
+    let .Some((prop, val)) = split_ics_property(line) else { return }
+    if prop == "UID" {
+        ev.uid = unescape_text(val)
+    } else if prop == "SUMMARY" {
+        ev.title = unescape_text(val)
+    } else if prop == "DTSTART" {
+        let (d, t) = parse_ics_datetime(val)
+        ev.start_date = d
+        ev.start_time = t
+    } else if prop == "DTEND" {
+        let (d, t) = parse_ics_datetime(val)
+        ev.end_date = d
+        ev.end_time = t
+    } else if prop == "RRULE" {
+        let rule = parse_rrule(val)
+        ev.r#recur = rule.freq
+        ev.recur_days = rule.by_day
+        ev.until_date = rule.until_date
+        ev.interval = rule.interval
+        ev.count = rule.count
+    } else if prop == "LOCATION" {
+        ev.location = unescape_text(val)
+    } else if prop == "DESCRIPTION" {
+        ev.notes = unescape_text(val)
+    }
+}
+
+/// Parses RFC 5545 iCalendar (`.ics`) text into normalized `ParsedCalendarEvent` entries.
+/// Supports line unfolding, text unescaping, `DTSTART`, `DTEND`, `RRULE`, `SUMMARY`, `LOCATION`,
+/// `DESCRIPTION`, and `UID`, while ignoring properties inside nested `VALARM` components.
+pub fn parse_ics_calendar(raw: str) -> Vec<ParsedCalendarEvent> {
+    let out: Vec<ParsedCalendarEvent> = []
+    let in_event = false
+    let alarm_depth: u64 = 0u64
+    let cur = ParsedCalendarEvent { r#recur: "none" }
+
+    for line in unfold_lines(raw) {
+        let trimmed = line.trim()
+        if trimmed.is_empty() { continue }
+        let up = std.text.upper(trimmed)
+        if up == "BEGIN:VEVENT" {
+            in_event = true
+            alarm_depth = 0u64
+            cur = ParsedCalendarEvent { r#recur: "none" }
+            continue
+        }
+        if up == "END:VEVENT" {
+            if in_event && !cur.title.is_empty() && !cur.start_date.is_empty() {
+                out.push(cur.clone())
+            }
+            in_event = false
+            alarm_depth = 0u64
+            continue
+        }
+        if !in_event { continue }
+        if up == "BEGIN:VALARM" {
+            alarm_depth += 1u64
+            continue
+        }
+        if up == "END:VALARM" {
+            if alarm_depth > 0u64 { alarm_depth -= 1u64 }
+            continue
+        }
+        if alarm_depth == 0u64 {
+            apply_vevent_property(mut cur, trimmed)
+        }
+    }
+    out
+}
